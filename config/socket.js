@@ -116,6 +116,19 @@ class SocketManager {
           return;
         }
 
+        // Voice calls get a longer grace period (the voice can keep going
+        // while the app's socket briefly drops, e.g. screen locked) and are
+        // billed only up to the moment of the disconnect. Chat and video
+        // keep the 30s timeout.
+        const disconnectedAt = new Date();
+        const {
+          getSession: getSessionForMode,
+        } = require("../utils/redis/sessionCacheService");
+        const sessionForMode = await getSessionForMode(sessionId);
+        const isVoiceCall =
+          sessionForMode?.mode === Enums.SERVICE.TYPE.CALL;
+        const disconnectDelayMs = isVoiceCall ? 60000 : 30000;
+
         const timer = setTimeout(async () => {
           try {
             const {
@@ -125,13 +138,6 @@ class SocketManager {
             const session = await getSession(sessionId);
             if (!session || session.status !== Enums.SERVICE.STATUS.ONGOING) {
               logger.warn(`[TIMEOUT] No ongoing session ${sessionId}`);
-              return;
-            }
-
-            if (session.mode === Enums.SERVICE.TYPE.CALL) {
-              logger.info(
-                `[TIMEOUT] Session ${sessionId} is a CALL, skipping auto-end on disconnect.`,
-              );
               return;
             }
             const userIn = await getInSession(sessionId, session.user_id);
@@ -178,8 +184,12 @@ class SocketManager {
             const allottedEnd = dbSession?.end_time
               ? new Date(dbSession.end_time)
               : null;
+            // Voice call: bill up to the disconnect, not the grace period.
+            const endCandidate = isVoiceCall ? disconnectedAt : now;
             const sessionEndTime =
-              allottedEnd && allottedEnd < now ? allottedEnd : now;
+              allottedEnd && allottedEnd < endCandidate
+                ? allottedEnd
+                : endCandidate;
             logger.info(
               `[TIMEOUT] Session ${sessionId} end_time set to ${sessionEndTime.toISOString()} (allotted end ${allottedEnd ? allottedEnd.toISOString() : "none"})`,
             );
@@ -287,7 +297,7 @@ class SocketManager {
               err,
             );
           }
-        }, 30000);
+        }, disconnectDelayMs);
         this.disconnectTimeouts.set(disconnectKey, timer);
         await updateUserActivity(
           userId.toString(),

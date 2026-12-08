@@ -226,13 +226,15 @@ async function createChatSession({
     );
 
     let activePromo = null;
+    // Promotional rate/commission kept apart from rate_per_minute when the
+    // session continues at the astrologer's rate after the promo minutes.
+    let promoSplitRate = null;
+    let promoSplitCommissionPct = null;
+    let promoNormalMinutes = 0;
 
-    if (promoEligible && rechargeAmount <= 50) {
+    // The promotional minutes apply whatever the recharge amount was.
+    if (promoEligible) {
       activePromo = await getActivePromotion(astrologer._id, mode);
-    } else if (rechargeAmount > 50) {
-      logger.info(
-        `[Promotion] Skipped for userId=${userId} because latest recharge ₹${rechargeAmount} > ₹50`,
-      );
     }
 
     if (activePromo) {
@@ -268,6 +270,36 @@ async function createChatSession({
           );
           promotionId = activePromo.promotion._id;
           walletEligibility = promoWalletEligibility;
+
+          // Promotional minutes the wallet covers (at most the configured
+          // ones), then the rest of the wallet at the astrologer's rate, so
+          // the session does not end after the promotional minutes.
+          if (promoWalletEligibility?.eligible) {
+            promotionalDuration = Math.min(
+              promotionalDuration,
+              promoWalletEligibility.maxDuration,
+            );
+            const [normalPricing] = await applyOffersOnRates(astrologer._id, [
+              serviceRate,
+            ]);
+            const normalRate = Number(normalPricing?.final_rate);
+            if (normalRate > 0) {
+              const walletAfterPromo = Math.max(
+                0,
+                Number(promoWalletEligibility.wallet?.balance || 0) -
+                promotionalDuration * promoRate,
+              );
+              promoNormalMinutes = Math.floor(walletAfterPromo / normalRate);
+              promoSplitRate = promoRate;
+              promoSplitCommissionPct = commission_pct;
+              rate = normalRate; // minutes after the promotional ones
+              commission_pct = serviceRate.commission_pct;
+            }
+            logger.info(
+              `[Promotion] userId=${userId} promoMinutes=${promotionalDuration} x ₹${promoRate} + ` +
+              `normalMinutes=${promoNormalMinutes} x ₹${normalRate} (wallet ₹${promoWalletEligibility.wallet?.balance})`,
+            );
+          }
 
           logger.info("[Promotion] Promotional pricing applied & claimed", {
             userId,
@@ -331,10 +363,10 @@ async function createChatSession({
     let realDuration;
 
     if (isPromotional) {
-      realDuration = freeDuration + promotionalDuration;
+      realDuration = freeDuration + promotionalDuration + promoNormalMinutes;
 
       logger.info(
-        `[Promotion] realDuration = freeDuration(${freeDuration}) + promotionalDuration(${promotionalDuration}) = ${realDuration}`,
+        `[Promotion] realDuration = freeDuration(${freeDuration}) + promotionalDuration(${promotionalDuration}) + normalMinutes(${promoNormalMinutes}) = ${realDuration}`,
       );
     } else {
       realDuration = (maxDuration ?? 0) + freeDuration;
@@ -369,6 +401,8 @@ async function createChatSession({
       isPromotional,
       promotionId,
       promotionalDuration,
+      promotionalRate: promoSplitRate,
+      promotionalCommissionPct: promoSplitCommissionPct,
     });
   } catch (error) {
     logger.error(`[createChatSession] Failed: ${error.message}`, {
@@ -665,6 +699,8 @@ async function createPaidSession({
   isPromotional = false,
   promotionId = null,
   promotionalDuration = 0,
+  promotionalRate = null,
+  promotionalCommissionPct = null,
 }) {
   const { saveSession } = require("../../utils/redis/sessionCacheService");
 
@@ -706,6 +742,8 @@ async function createPaidSession({
     is_promotional: isPromotional,
     promotion_id: promotionId,
     promotionalDuration,
+    promotional_rate: promotionalRate,
+    promotional_commission_pct: promotionalCommissionPct,
   });
 
   logger.info(

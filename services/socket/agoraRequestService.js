@@ -245,7 +245,12 @@ function registerAgoraCallHandlers(socketManager, socket) {
           socketManager.io.to(`user_${result.session.astrologer_user_id}`).emit("agora_call_auto_completed", autoEndPayload);
         }
       }, timeoutMs);
-      socketManager.sessionTimeouts.set(sessionId, timeout);
+      // Same shape as chat sessions, so ending or extending the call
+      // (chat_session_end / chat_session_extend) can clear this timer.
+      socketManager.sessionTimeouts.set(sessionId, {
+        durationTimeout: timeout,
+        finalTimeout: null,
+      });
 
       let user = await getUser(updatedSession.user_id);
       if (!user) {
