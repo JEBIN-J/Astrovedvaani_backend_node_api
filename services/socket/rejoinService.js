@@ -65,12 +65,23 @@ module.exports = async function registerRejoinService(socketManager, socket) {
 
           socket.join(`session_${sessionId}`);
 
+          // Rejoin during the free minutes: also count the paid minutes the
+          // wallet covers after them (as sent at accept), so the app's
+          // countdown does not stop at the end of the free minutes.
+          const {
+            projectPaidMinutesAfterFree,
+          } = require("../session/sessionService");
+          const projectedPaidMinutes =
+            await projectPaidMinutesAfterFree(session);
+          const shownDurationMinutes =
+            Number(session.duration_minutes || 0) + projectedPaidMinutes;
+
           const remainingSeconds = Math.max(
             Math.floor(
               (new Date(session.end_time) - now) / 1000
             ),
             0
-          );
+          ) + projectedPaidMinutes * 60;
 
           const astrologer = await getUser(
             session.astrologer_user_id
@@ -96,7 +107,7 @@ module.exports = async function registerRejoinService(socketManager, socket) {
               sessionId: session._id,
               chatId: session.chat_id,
 
-              duration: session.duration_minutes,
+              duration: shownDurationMinutes,
               ratePerMinute: session.rate_per_minute,
               totalAmount: session.total_amount,
 
@@ -130,7 +141,7 @@ module.exports = async function registerRejoinService(socketManager, socket) {
 
           else {
             const totalSeconds =
-              session.duration_minutes * 60;
+              shownDurationMinutes * 60;
 
             const usedSeconds = Math.max(
               totalSeconds - remainingSeconds,
@@ -151,7 +162,7 @@ module.exports = async function registerRejoinService(socketManager, socket) {
               sessionId: session._id,
               chatId: session.chat_id,
 
-              duration: session.duration_minutes,
+              duration: shownDurationMinutes,
               ratePerMinute: session.rate_per_minute,
               totalAmount: session.total_amount,
 

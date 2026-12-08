@@ -129,7 +129,11 @@ class SocketManager {
           sessionForMode?.mode === Enums.SERVICE.TYPE.CALL;
         const disconnectDelayMs = isVoiceCall ? 60000 : 30000;
 
-        const timer = setTimeout(async () => {
+        // Set when the end was held back for a recharge (customer offline
+        // while paying): if it still ends, bill only up to the disconnect.
+        let waitedForRecharge = false;
+
+        const onDisconnectTimeout = async () => {
           try {
             const {
               getSession,
@@ -154,6 +158,27 @@ class SocketManager {
             if (!stillDisconnected) {
               logger.info(`[TIMEOUT] User returned to chat. Skip auto-end.`);
               return;
+            }
+            // Customer offline because they are paying a recharge (Razorpay /
+            // UPI app): wait for the payment instead of ending the session.
+            if (session.user_id.toString() === userId.toString()) {
+              const {
+                isRechargeInProgress,
+                RECHARGE_RECHECK_MS,
+              } = require("../services/session/sessionService");
+              if (
+                await isRechargeInProgress(session.user_id, session.start_time)
+              ) {
+                waitedForRecharge = true;
+                logger.info(
+                  `[TIMEOUT] Session ${sessionId}: customer is paying a recharge, waiting before auto-end.`,
+                );
+                this.disconnectTimeouts.set(
+                  disconnectKey,
+                  setTimeout(onDisconnectTimeout, RECHARGE_RECHECK_MS),
+                );
+                return;
+              }
             }
             const now = new Date();
             const elapsed = now - new Date(session.start_time);
@@ -185,7 +210,9 @@ class SocketManager {
               ? new Date(dbSession.end_time)
               : null;
             // Voice call: bill up to the disconnect, not the grace period.
-            const endCandidate = isVoiceCall ? disconnectedAt : now;
+            // Also after waiting for a recharge that did not come through.
+            const endCandidate =
+              isVoiceCall || waitedForRecharge ? disconnectedAt : now;
             const sessionEndTime =
               allottedEnd && allottedEnd < endCandidate
                 ? allottedEnd
@@ -297,7 +324,8 @@ class SocketManager {
               err,
             );
           }
-        }, disconnectDelayMs);
+        };
+        const timer = setTimeout(onDisconnectTimeout, disconnectDelayMs);
         this.disconnectTimeouts.set(disconnectKey, timer);
         await updateUserActivity(
           userId.toString(),

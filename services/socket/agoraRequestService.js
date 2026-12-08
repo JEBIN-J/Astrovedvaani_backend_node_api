@@ -2,7 +2,7 @@ const logger = require('../../utils/logger');
 const emitSocketError = require("../../utils/socketError");
 const Enums = require('../../utils/constants');
 const { generateAgoraToken, generateChannelName } = require('../../services/agora/agoraService');
-const { createChatSession } = require('../session/sessionService');
+const { createChatSession, activatePostFreePhase, projectPaidMinutesAfterFree } = require('../session/sessionService');
 const { updateAstrologerBusyStatus } = require('../session/astrologerService');
 const ConsultationSession = require('../../models/ConsultationSession');
 const { isValidationAllowed } = require('../admin/validationSetting');
@@ -173,8 +173,14 @@ function registerAgoraCallHandlers(socketManager, socket) {
         channelName, userUid, astroUid, duration: existingSession.duration_minutes
       });
 
-      const userToken = await generateAgoraToken(channelName, userUid, 'publisher', existingSession.duration_minutes);
-      const astroToken = await generateAgoraToken(channelName, astroUid, 'publisher', existingSession.duration_minutes);
+      // Free call: the wallet's paid minutes follow the free ones (started
+      // when the free minutes end), so the apps' countdown and the Agora
+      // tokens cover the whole time, not only the free minutes.
+      const projectedPaidMinutes = await projectPaidMinutesAfterFree(existingSession);
+      const shownDuration = Number(existingSession.duration_minutes || 0) + projectedPaidMinutes;
+
+      const userToken = await generateAgoraToken(channelName, userUid, 'publisher', shownDuration);
+      const astroToken = await generateAgoraToken(channelName, astroUid, 'publisher', shownDuration);
 
       // 🔍 Step 3: Update session DB
       const updatedSession = await ConsultationSession.findByIdAndUpdate(
@@ -227,8 +233,7 @@ function registerAgoraCallHandlers(socketManager, socket) {
       socketManager.setActiveSession(updatedSession.user_id, userId, sessionId);
 
       // 🔍 Timeout tracking
-      const timeoutMs = updatedSession.duration_minutes * 60 * 1000 + 30000;
-      const timeout = setTimeout(async () => {
+      const autoEndCall = async () => {
         logger.warn(`[SOCKET] Auto-ending session ${sessionId} after timeout`);
         socketManager.clearActiveSession(updatedSession.user_id.toString(), updatedSession.astrologer_user_id.toString());
         socketManager.sessionTimeouts.delete(sessionId);
@@ -244,13 +249,60 @@ function registerAgoraCallHandlers(socketManager, socket) {
           socketManager.io.to(`user_${result.session.user_id}`).emit("agora_call_auto_completed", autoEndPayload);
           socketManager.io.to(`user_${result.session.astrologer_user_id}`).emit("agora_call_auto_completed", autoEndPayload);
         }
-      }, timeoutMs);
+      };
       // Same shape as chat sessions, so ending or extending the call
-      // (chat_session_end / chat_session_extend) can clear this timer.
-      socketManager.sessionTimeouts.set(sessionId, {
-        durationTimeout: timeout,
-        finalTimeout: null,
-      });
+      // (chat_session_end / chat_session_extend) can clear these timers.
+      const setCallTimeout = (ms) => {
+        socketManager.sessionTimeouts.set(sessionId, {
+          durationTimeout: setTimeout(autoEndCall, ms),
+          finalTimeout: null,
+        });
+      };
+
+      const freeDurationMin = Number(updatedSession.freeDuration || 0);
+      const inFreePhase =
+        updatedSession.is_free &&
+        freeDurationMin > 0 &&
+        Number(updatedSession.duration_minutes) <= freeDurationMin;
+
+      if (inFreePhase) {
+        // As in chat: when the free minutes end, start the paid phase from
+        // the wallet (₹2 promo minutes, then the astrologer's rate) and run
+        // the call to its new end. With no money the call ends as before.
+        const freePhaseTimeout = setTimeout(async () => {
+          try {
+            const latest = await ConsultationSession.findById(sessionId);
+            if (!latest || latest.status !== Enums.SERVICE.STATUS.ONGOING) return;
+            if (Number(latest.duration_minutes) > freeDurationMin) {
+              // Already extended meanwhile: run to the session's end time.
+              setCallTimeout(Math.max(0, new Date(latest.end_time) - Date.now()) + 30000);
+              return;
+            }
+            const phaseResult = await activatePostFreePhase({ sessionId });
+            if (!phaseResult?.success) throw new Error("Unable to activate post-free call phase.");
+            // activatePostFreePhase rewrites the cached session; keep the
+            // call's Agora details there for rejoin.
+            const cached = await getSession(sessionId);
+            if (cached) {
+              await updateSession(sessionId, {
+                ...cached,
+                agora: { channelName, userUid, astroUid, userToken, astroToken, mode: updatedSession.mode },
+              });
+            }
+            logger.info(`[SOCKET] Call ${sessionId}: free minutes over, paid phase ${phaseResult.paidDuration} min.`);
+            setCallTimeout(Number(phaseResult.paidDuration) * 60 * 1000 + 30000);
+          } catch (err) {
+            logger.warn(`[SOCKET] Call ${sessionId}: no paid phase after free minutes (${err.message}). Ending.`);
+            setCallTimeout(30000);
+          }
+        }, freeDurationMin * 60 * 1000);
+        socketManager.sessionTimeouts.set(sessionId, {
+          durationTimeout: freePhaseTimeout,
+          finalTimeout: null,
+        });
+      } else {
+        setCallTimeout(updatedSession.duration_minutes * 60 * 1000 + 30000);
+      }
 
       let user = await getUser(updatedSession.user_id);
       if (!user) {
@@ -277,7 +329,7 @@ function registerAgoraCallHandlers(socketManager, socket) {
         mode: updatedSession.mode,
         astrologerId: updatedSession.astrologer_user_id,
         chatId: updatedSession.chat_id || null,
-        duration: updatedSession.duration_minutes,
+        duration: shownDuration,
         ratePerMinute: updatedSession.rate_per_minute,
         totalAmount: updatedSession.total_amount,
         startTime: updatedSession.start_time,
@@ -298,7 +350,7 @@ function registerAgoraCallHandlers(socketManager, socket) {
         mode: updatedSession.mode,
         userId: updatedSession.user_id,
         chatId: updatedSession.chat_id || null,
-        duration: updatedSession.duration_minutes,
+        duration: shownDuration,
         ratePerMinute: updatedSession.rate_per_minute,
         totalAmount: updatedSession.total_amount,
         startTime: updatedSession.start_time,

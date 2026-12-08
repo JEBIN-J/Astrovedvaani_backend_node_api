@@ -686,6 +686,116 @@ async function activatePostFreePhase({ sessionId }) {
   };
 }
 
+// Read-only forecast of the paid minutes activatePostFreePhase will add when
+// the free minutes end, from the wallet as it is now (₹2 promo minutes first
+// for a user who has not used the offer, then the astrologer's rate). Nothing
+// is claimed or saved. The apps set their countdown once from the duration
+// they are sent, so a free session started with money in the wallet is shown
+// the whole time instead of only the free minutes.
+async function projectPaidMinutesAfterFree(session) {
+  try {
+    const freeDuration = Number(session?.freeDuration || 0);
+    if (!session?.is_free || !(freeDuration > 0)) return 0;
+    // Paid phase already set (or extended): duration_minutes is the real total.
+    if (Number(session.duration_minutes) > freeDuration) return 0;
+
+    const details = await getAstrologerDetails(session.astrologer_user_id, {
+      service_type: session.mode,
+    });
+    const astrologer = details?.astrologer;
+    const serviceRate = details?.serviceRate;
+    if (!astrologer || !serviceRate?.rate) return 0;
+
+    const [pricing] = await applyOffersOnRates(astrologer._id, [serviceRate]);
+    const normalRate = Number(pricing?.final_rate);
+
+    const promo = await resolvePromotionForUser(
+      session.user_id,
+      astrologer._id,
+      session.mode,
+    );
+    if (promo) {
+      const promoEligibility = await userService.getWalletSessionEligibility(
+        session.user_id,
+        promo.rate,
+      );
+      if (promoEligibility?.eligible) {
+        const promoMinutes = Math.min(
+          promo.minutes,
+          promoEligibility.maxDuration,
+        );
+        const walletAfterPromo = Math.max(
+          0,
+          Number(promoEligibility.wallet?.balance || 0) -
+          promoMinutes * promo.rate,
+        );
+        const normalMinutes =
+          normalRate > 0 ? Math.floor(walletAfterPromo / normalRate) : 0;
+        return promoMinutes + normalMinutes;
+      }
+    }
+
+    if (!(normalRate > 0)) return 0;
+    const eligibility = await userService.getWalletSessionEligibility(
+      session.user_id,
+      normalRate,
+    );
+    return eligibility?.eligible ? Number(eligibility.maxDuration) : 0;
+  } catch (err) {
+    logger.warn(
+      `[PostFree] Could not forecast paid minutes for session ${session?._id}: ${err.message}`,
+    );
+    return 0;
+  }
+}
+
+// A customer recharging during a session leaves the app (Razorpay / UPI app)
+// and the payment can take a few minutes; the webhook then credits the wallet
+// and the app extends the session. The timers that would close the session
+// meanwhile (recharge window, end of paid time, phone offline) wait while a
+// recharge started during this session is pending — at most
+// RECHARGE_WAIT_MAX_MS after it was started — or was paid moments ago (the
+// app's extend is on its way).
+const RECHARGE_WAIT_MAX_MS = 5 * 60 * 1000;
+const RECHARGE_RECHECK_MS = 15 * 1000;
+
+async function isRechargeInProgress(userId, sessionStart) {
+  try {
+    const Wallet = require("../../models/Wallet");
+    const wallet = await Wallet.findOne({ user_id: userId });
+    if (!wallet) return false;
+
+    const now = Date.now();
+    const since = new Date(
+      Math.max(
+        new Date(sessionStart || 0).getTime(),
+        now - RECHARGE_WAIT_MAX_MS,
+      ),
+    );
+    const recharge = await WalletLedger.findOne({
+      wallet_id: wallet._id,
+      transaction_type: Enums.TRANSACTION.TYPE.RECHARGE,
+      $or: [
+        {
+          payment_status: Enums.PAYMENT.STATUS.PENDING,
+          createdAt: { $gte: since },
+        },
+        {
+          payment_status: Enums.PAYMENT.STATUS.PAID,
+          createdAt: { $gte: new Date(sessionStart || 0) },
+          updatedAt: { $gte: new Date(now - 60 * 1000) },
+        },
+      ],
+    }).lean();
+    return !!recharge;
+  } catch (err) {
+    logger.warn(
+      `[RechargeWait] Could not check pending recharge for user ${userId}: ${err.message}`,
+    );
+    return false;
+  }
+}
+
 async function createPaidSession({
   userId,
   astrologer,
@@ -834,4 +944,7 @@ module.exports = {
   reconcilePromotionalUsage,
   isPromotionStillValid,
   resolvePromotionForUser,
+  projectPaidMinutesAfterFree,
+  isRechargeInProgress,
+  RECHARGE_RECHECK_MS,
 };

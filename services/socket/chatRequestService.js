@@ -10,6 +10,9 @@ const {
   reconcilePromotionalUsage,
   resolvePromotionForUser,
   claimPromotionalEligibility,
+  projectPaidMinutesAfterFree,
+  isRechargeInProgress,
+  RECHARGE_RECHECK_MS,
 } = require("../../services/session/sessionService");
 const {
   createLedgerEntriesForSession,
@@ -379,7 +382,19 @@ function handleChatRequestEvents(socketManager, socket) {
         },
         { new: true },
       );
-      await updateSession(sessionId, updatedSession.toObject());
+      // The apps set their countdown once from the duration sent below. For
+      // a free session, add the paid minutes the wallet already covers after
+      // the free ones (the paid phase still starts at the end of the free
+      // minutes, as before); otherwise the app stops at the free minutes.
+      // shown_paid_minutes lets an extend during the free minutes tell the
+      // app only the minutes it is not already counting.
+      const shownPaidMinutes = await projectPaidMinutesAfterFree(updatedSession);
+      const shownDuration =
+        Number(updatedSession.duration_minutes || 0) + shownPaidMinutes;
+      await updateSession(sessionId, {
+        ...updatedSession.toObject(),
+        ...(shownPaidMinutes > 0 ? { shown_paid_minutes: shownPaidMinutes } : {}),
+      });
       await setInSession(sessionId, updatedSession.user_id, true);
       await setInSession(sessionId, updatedSession.astrologer_user_id, true);
       if (updatedSession.is_free) {
@@ -436,6 +451,28 @@ function handleChatRequestEvents(socketManager, socket) {
             logger.info(
               `[SOCKET] Session ${sessionId} is no longer ongoing. Skipping auto-finalize.`,
             );
+            return;
+          }
+
+          // Customer is paying a recharge: keep the session open (the
+          // extend that follows clears this timer). Not billed: the bill
+          // uses the session's end time.
+          if (
+            await isRechargeInProgress(
+              latestSession.user_id,
+              latestSession.start_time,
+            )
+          ) {
+            logger.info(
+              `[SOCKET] Session ${sessionId}: recharge in progress, waiting before auto-finalize.`,
+            );
+            socketManager.sessionTimeouts.set(sessionId, {
+              durationTimeout: setTimeout(
+                finalizeSessionAfterTimeout,
+                RECHARGE_RECHECK_MS,
+              ),
+              finalTimeout: null,
+            });
             return;
           }
 
@@ -665,7 +702,7 @@ function handleChatRequestEvents(socketManager, socket) {
         profilePicture: reqUser?.profilePicture || "",
         sessionId: updatedSession._id,
         chatId: updatedSession.chat_id,
-        duration: updatedSession.duration_minutes,
+        duration: shownDuration,
         ratePerMinute: updatedSession.rate_per_minute,
         totalAmount: updatedSession.total_amount,
         startTime: updatedSession.start_time,
@@ -682,7 +719,7 @@ function handleChatRequestEvents(socketManager, socket) {
           profilePicture: astrologer?.profilePicture || "",
           sessionId: updatedSession._id,
           chatId: updatedSession.chat_id,
-          duration: updatedSession.duration_minutes,
+          duration: shownDuration,
           ratePerMinute: updatedSession.rate_per_minute,
           totalAmount: updatedSession.total_amount,
           startTime: updatedSession.start_time,
@@ -699,7 +736,7 @@ function handleChatRequestEvents(socketManager, socket) {
           astrologer_id: updatedSession.astrologer_id,
           sessionId: updatedSession._id,
           chatId: updatedSession.chat_id,
-          duration: updatedSession.duration_minutes,
+          duration: shownDuration,
           ratePerMinute: updatedSession.rate_per_minute,
           totalAmount: updatedSession.total_amount,
           startTime: updatedSession.start_time,
@@ -744,7 +781,28 @@ function handleChatRequestEvents(socketManager, socket) {
         return callback?.({ success: false, message: "Session not found." });
       }
 
-      const userIn = await getInSession(sessionId, session.user_id);
+      let userIn = await getInSession(sessionId, session.user_id);
+      if (
+        !userIn &&
+        userId.toString() === session.user_id.toString() &&
+        session.status === Enums.SERVICE.STATUS.ONGOING
+      ) {
+        // The customer's own chat screen is asking (after a recharge), so
+        // the phone is connected again even if the rejoin did not mark it
+        // (e.g. it reconnected late while paying). Mark it back in the
+        // session and stop its disconnect timer instead of refusing.
+        await setInSession(sessionId, session.user_id, true);
+        const disconnectKey = `${sessionId}_${session.user_id}`;
+        const disconnectTimer = socketManager.disconnectTimeouts?.get(disconnectKey);
+        if (disconnectTimer) {
+          clearTimeout(disconnectTimer);
+          socketManager.disconnectTimeouts.delete(disconnectKey);
+        }
+        userIn = true;
+        logger.info(
+          `[SOCKET] chat_session_extend: customer ${userId} back in session ${sessionId}.`,
+        );
+      }
       if (!userIn) {
         return callback?.({ success: false, message: "User is not in session." });
       }
@@ -1117,7 +1175,7 @@ function handleChatRequestEvents(socketManager, socket) {
           });
       }, actualRemainingMs);
 
-      const finalTimeout = setTimeout(async () => {
+      const finalizeAfterExtendedTime = async () => {
         try {
           const latestSession = await ConsultationSession.findById(sessionId);
           if (!latestSession) return;
@@ -1127,6 +1185,28 @@ function handleChatRequestEvents(socketManager, socket) {
             logger.info(
               `[EXTEND TIMER] Session extended again. Ignoring old timeout.`,
             );
+            return;
+          }
+          // Customer is paying a recharge: keep the session open (the
+          // extend that follows clears this timer). Not billed: the bill
+          // uses the session's end time.
+          if (
+            latestSession.status === Enums.SERVICE.STATUS.ONGOING &&
+            await isRechargeInProgress(
+              latestSession.user_id,
+              latestSession.start_time,
+            )
+          ) {
+            logger.info(
+              `[EXTEND TIMER] Session ${sessionId}: recharge in progress, waiting before auto-finalize.`,
+            );
+            socketManager.sessionTimeouts.set(sessionId, {
+              durationTimeout: null,
+              finalTimeout: setTimeout(
+                finalizeAfterExtendedTime,
+                RECHARGE_RECHECK_MS,
+              ),
+            });
             return;
           }
 
@@ -1185,20 +1265,36 @@ function handleChatRequestEvents(socketManager, socket) {
             err,
           );
         }
-      }, actualRemainingMs + bufferMs);
+      };
+      const finalTimeout = setTimeout(
+        finalizeAfterExtendedTime,
+        actualRemainingMs + bufferMs,
+      );
 
       socketManager.sessionTimeouts.set(sessionId, {
         durationTimeout,
         finalTimeout,
       });
 
+      // During the free minutes the apps already count the paid minutes the
+      // wallet covered at accept (shown_paid_minutes): send only the minutes
+      // they are not counting yet, so their countdown matches the session.
+      const alreadyShownMinutes =
+        alreadyGrantedWalletMinutes === 0
+          ? Number(session.shown_paid_minutes || 0)
+          : 0;
+      const appAdditionalMinutes = Math.max(
+        0,
+        additionalMinutes - alreadyShownMinutes,
+      );
+
       const payload = {
         sessionId,
-        additionalMinutes,
+        additionalMinutes: appAdditionalMinutes,
         totalDuration: updatedSession.duration_minutes,
-        remainingMinutes: additionalMinutes,
+        remainingMinutes: appAdditionalMinutes,
         timestamp: Date.now(),
-        message: `Session extended by ${additionalMinutes} minutes.`,
+        message: `Session extended by ${appAdditionalMinutes} minutes.`,
         channelId: updatedSession.mode,
       };
 
@@ -1208,9 +1304,9 @@ function handleChatRequestEvents(socketManager, socket) {
 
       return callback?.({
         success: true,
-        additionalMinutes,
+        additionalMinutes: appAdditionalMinutes,
         totalDuration: updatedSession.duration_minutes,
-        remainingMinutes: additionalMinutes,
+        remainingMinutes: appAdditionalMinutes,
         sessionId,
       });
     } catch (err) {
