@@ -44,6 +44,28 @@ function isUserEligibleForPromotion(user) {
   return true;
 }
 
+// The promotional offer (e.g. ₹2/min for 5 min) this user can still get with
+// this astrologer: once per user, from the astrologer's active promotion.
+// null when the user already used it or the astrologer has no active one.
+async function resolvePromotionForUser(userId, astrologerId, mode) {
+  const user = await User.findById(userId).lean();
+  if (!isUserEligibleForPromotion(user)) return null;
+
+  const activePromo = await getActivePromotion(astrologerId, mode);
+  if (!activePromo) return null;
+
+  const rate = Number(activePromo.promoService.promotional_rate);
+  const minutes = Number(activePromo.promoService.promotional_minutes || 0);
+  if (!(rate > 0) || !(minutes > 0)) return null;
+
+  return {
+    promotionId: activePromo.promotion._id,
+    rate,
+    minutes,
+    commissionPct: Number(activePromo.promoService.commission_pct),
+  };
+}
+
 async function claimPromotionalEligibility(userId) {
   const claimed = await User.findOneAndUpdate(
     {
@@ -431,12 +453,10 @@ async function activatePostFreePhase({ sessionId }) {
 
   let activePromo = null;
 
-  if (promoEligible && rechargeAmount <= 50) {
+  // New user after the free minutes: the promotional minutes apply whatever
+  // the recharge amount was.
+  if (promoEligible) {
     activePromo = await getActivePromotion(astrologer._id, mode);
-  } else if (rechargeAmount > 50) {
-    logger.info(
-      `[PostFree] Promo skipped for userId=${userId} because latest recharge ₹${rechargeAmount} > ₹50`,
-    );
   }
 
   let rate;
@@ -445,6 +465,10 @@ async function activatePostFreePhase({ sessionId }) {
   let promotionId = null;
   let promotionalDuration = 0;
   let paidDuration = 0;
+  // Promotional rate/commission kept apart from rate_per_minute when the
+  // session continues at the astrologer's rate after the promo minutes.
+  let promoSplitRate = null;
+  let promoSplitCommissionPct = null;
 
   if (activePromo) {
     const promoRate = Number(activePromo.promoService.promotional_rate);
@@ -469,12 +493,46 @@ async function activatePostFreePhase({ sessionId }) {
 
         if (claimed) {
           isPromotional = true;
-          rate = promoRate;
-          commission_pct = Number(
+          promotionId = activePromo.promotion._id;
+
+          // Promotional minutes the wallet covers (at most the configured
+          // ones), then the rest of the wallet at the astrologer's rate.
+          promotionalDuration = Math.min(
+            promotionalDuration,
+            promoWalletEligibility.maxDuration,
+          );
+          promoSplitRate = promoRate;
+          promoSplitCommissionPct = Number(
             activePromo.promoService.commission_pct,
           );
-          promotionId = activePromo.promotion._id;
-          paidDuration = promotionalDuration;
+
+          const [normalPricing] = await applyOffersOnRates(astrologer._id, [
+            serviceRate,
+          ]);
+          const normalRate = Number(normalPricing?.final_rate);
+          const walletAfterPromo = Math.max(
+            0,
+            Number(promoWalletEligibility.wallet?.balance || 0) -
+            promotionalDuration * promoRate,
+          );
+          const normalMinutes =
+            normalRate > 0 ? Math.floor(walletAfterPromo / normalRate) : 0;
+
+          if (normalRate > 0) {
+            rate = normalRate; // minutes after the promotional ones
+            commission_pct = serviceRate.commission_pct;
+          } else {
+            rate = promoRate;
+            commission_pct = promoSplitCommissionPct;
+            promoSplitRate = null; // single-rate session
+            promoSplitCommissionPct = null;
+          }
+          paidDuration = promotionalDuration + normalMinutes;
+
+          logger.info(
+            `[PostFree] userId=${userId} promoMinutes=${promotionalDuration} x ₹${promoRate} + ` +
+            `normalMinutes=${normalMinutes} x ₹${normalRate} (wallet ₹${promoWalletEligibility.wallet?.balance})`,
+          );
 
           logger.info("[PostFree] Promotional phase started", {
             userId,
@@ -563,6 +621,10 @@ async function activatePostFreePhase({ sessionId }) {
   session.promotionalDuration = isPromotional
     ? promotionalDuration
     : 0;
+  if (isPromotional && promoSplitRate !== null) {
+    session.promotional_rate = promoSplitRate;
+    session.promotional_commission_pct = promoSplitCommissionPct;
+  }
 
   await session.save();
 
@@ -733,4 +795,5 @@ module.exports = {
   releasePromotionalEligibility,
   reconcilePromotionalUsage,
   isPromotionStillValid,
+  resolvePromotionForUser,
 };

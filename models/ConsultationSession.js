@@ -129,6 +129,19 @@ const consultationSessionSchema = new Schema(
       min: 0,
     },
 
+    // Set only when a promotional session is extended: the promotional
+    // minutes keep their own rate/commission, and rate_per_minute /
+    // commission_pct then hold the astrologer's normal rate for the
+    // minutes after them. null = single-rate session (old billing).
+    promotional_rate: {
+      type: Number,
+      default: null,
+    },
+    promotional_commission_pct: {
+      type: Number,
+      default: null,
+    },
+
 
     promotion_id: {
       type: Schema.Types.ObjectId,

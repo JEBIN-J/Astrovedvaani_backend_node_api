@@ -169,10 +169,24 @@ class SocketManager {
               ? Enums.SERVICE.STATUS_REASON.COMPLETED.ASTROLOGER_NETWORK_ISSUE
               : Enums.SERVICE.STATUS_REASON.COMPLETED.USER_NETWORK_ISSUE;
               const endTime = new Date() - 30 * 1000; // backdate by 30s to approximate disconnect time
+            // Never end later than the session's allotted end time (as the
+            // manual end does): billing minutes past it would exceed what the
+            // wallet covers, and the ledger then charges nothing at all.
+            const dbSession = await ConsultationSession.findById(sessionId)
+              .select("end_time")
+              .lean();
+            const allottedEnd = dbSession?.end_time
+              ? new Date(dbSession.end_time)
+              : null;
+            const sessionEndTime =
+              allottedEnd && allottedEnd < now ? allottedEnd : now;
+            logger.info(
+              `[TIMEOUT] Session ${sessionId} end_time set to ${sessionEndTime.toISOString()} (allotted end ${allottedEnd ? allottedEnd.toISOString() : "none"})`,
+            );
             await ConsultationSession.findByIdAndUpdate(
               sessionId,
               {
-                end_time: now,
+                end_time: sessionEndTime,
                 // completed_at: now,
                 // forced_end_reason: `Participant ${userId} disconnected for too long`,
                 // duration_minutes: billableMinutes,

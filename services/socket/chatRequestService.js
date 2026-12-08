@@ -8,6 +8,8 @@ const {
   activatePostFreePhase,
   releasePromotionalEligibility,
   reconcilePromotionalUsage,
+  resolvePromotionForUser,
+  claimPromotionalEligibility,
 } = require("../../services/session/sessionService");
 const {
   createLedgerEntriesForSession,
@@ -615,28 +617,39 @@ function handleChatRequestEvents(socketManager, socket) {
             err,
           );
 
-          try {
-            const failedSession =
-              await ConsultationSession.findById(sessionId);
-
-            if (
-              failedSession &&
-              failedSession.status ===
-              Enums.SERVICE.STATUS.ONGOING
-            ) {
-              await finalizeSession(
-                sessionId,
-                userId,
-                Enums.SERVICE.STATUS_REASON.COMPLETED.DURATION_EXPIRED,
-                "Unable to start paid phase after free duration",
+          // Free minutes are over and the paid phase could not start (e.g.
+          // empty wallet). The app now shows its recharge prompt; a
+          // recharge extends the session (chat_session_extend clears this
+          // timer). Without one, end the session properly — status,
+          // cache, astrologer and both apps — at the free minutes (₹0).
+          const RECHARGE_WINDOW_MS = 75 * 1000;
+          logger.info(
+            `[SOCKET] Session ${sessionId}: waiting ${RECHARGE_WINDOW_MS / 1000}s for a recharge before ending.`,
+          );
+          const rechargeWindowTimeout = setTimeout(async () => {
+            try {
+              const latest = await ConsultationSession.findById(sessionId);
+              if (
+                !latest ||
+                latest.status !== Enums.SERVICE.STATUS.ONGOING ||
+                Number(latest.duration_minutes) >
+                Number(latest.freeDuration || 0) // extended meanwhile
+              ) {
+                return;
+              }
+              await finalizeSessionAfterTimeout();
+            } catch (finalizeError) {
+              logger.error(
+                `[SOCKET] Failed to finalize session after post-free phase error:`,
+                finalizeError,
               );
             }
-          } catch (finalizeError) {
-            logger.error(
-              `[SOCKET] Failed to finalize session after post-free phase error:`,
-              finalizeError,
-            );
-          }
+          }, RECHARGE_WINDOW_MS);
+
+          socketManager.sessionTimeouts.set(sessionId, {
+            durationTimeout: rechargeWindowTimeout,
+            finalTimeout: null,
+          });
         }
       }, freeDurationMs);
 
@@ -836,8 +849,39 @@ function handleChatRequestEvents(socketManager, socket) {
         }
       }
 
-      const walletMoneyAlreadyCommitted =
-        alreadyGrantedWalletMinutes * oldRatePerMin;
+      // Promotional session extended after its promo minutes: keep the promo
+      // minutes at the promo rate and bill the new minutes at the
+      // astrologer's rate, instead of averaging both into one rate.
+      // First extension: rate_per_minute still holds the promo rate.
+      // Later ones: promotional_rate holds it and rate_per_minute holds the
+      // astrologer's rate for the minutes after the promo.
+      const splitPromo =
+        wasPromotional &&
+        alreadyGrantedWalletMinutes > 0 &&
+        Number(session.promotionalDuration || 0) > 0;
+      const promoAlreadySplit =
+        splitPromo &&
+        session.promotional_rate !== null &&
+        session.promotional_rate !== undefined;
+      const promoMinutes = splitPromo
+        ? Math.min(
+          Number(session.promotionalDuration || 0),
+          alreadyGrantedWalletMinutes,
+        )
+        : 0;
+      const promoRate = promoAlreadySplit
+        ? Number(session.promotional_rate)
+        : Number(oldRatePerMin);
+      const promoCommissionPct = promoAlreadySplit
+        ? Number(session.promotional_commission_pct)
+        : Number(oldCommissionPct);
+      const normalMinutesSoFar = promoAlreadySplit
+        ? Math.max(0, alreadyGrantedWalletMinutes - promoMinutes)
+        : 0;
+
+      const walletMoneyAlreadyCommitted = splitPromo
+        ? promoMinutes * promoRate + normalMinutesSoFar * oldRatePerMin
+        : alreadyGrantedWalletMinutes * oldRatePerMin;
 
       const walletBalance = wallet.balance;
       const remainingWalletBalance = Math.max(
@@ -845,9 +889,50 @@ function handleChatRequestEvents(socketManager, socket) {
         walletBalance - walletMoneyAlreadyCommitted,
       );
 
-      const additionalWalletMinutes = Math.floor(
-        remainingWalletBalance / newRatePerMin,
-      );
+      // New user recharging after (or during) the free minutes, before any
+      // paid minute: the first minutes are the promotional ones (e.g. 5 min
+      // at ₹2, once per user), the rest of the wallet goes at the
+      // astrologer's rate.
+      let freePromo = null;
+      let freePromoMinutes = 0;
+      if (
+        !wasPromotional &&
+        freeDuration > 0 &&
+        alreadyGrantedWalletMinutes === 0
+      ) {
+        const offer = await resolvePromotionForUser(
+          session.user_id,
+          session.astrologer_id,
+          session.mode,
+        );
+        if (offer) {
+          const fundedPromoMinutes = Math.min(
+            offer.minutes,
+            Math.floor(remainingWalletBalance / offer.rate),
+          );
+          if (
+            fundedPromoMinutes > 0 &&
+            (await claimPromotionalEligibility(session.user_id))
+          ) {
+            freePromo = offer;
+            freePromoMinutes = fundedPromoMinutes;
+          }
+        }
+      }
+      const freePromoCost = freePromo ? freePromoMinutes * freePromo.rate : 0;
+
+      const additionalWalletMinutes =
+        freePromoMinutes +
+        Math.floor(
+          Math.max(0, remainingWalletBalance - freePromoCost) / newRatePerMin,
+        );
+
+      if (freePromo) {
+        logger.info(
+          `[EXTEND PROMO START] sessionId=${sessionId} promoMinutes=${freePromoMinutes} x ₹${freePromo.rate} + ` +
+          `normalMinutes=${additionalWalletMinutes - freePromoMinutes} x ₹${newRatePerMin}`,
+        );
+      }
 
       const totalNewMinutes = previousTotalDuration + additionalWalletMinutes;
 
@@ -890,7 +975,9 @@ function handleChatRequestEvents(socketManager, socket) {
       const oldAmount = oldPaidMinutes * oldRatePerMin;
       const oldCommissionMoney = (oldAmount * oldCommissionPct) / 100;
 
-      const newAmount = additionalMinutes * newRatePerMin;
+      const newAmount = freePromo
+        ? freePromoCost + (additionalMinutes - freePromoMinutes) * newRatePerMin
+        : additionalMinutes * newRatePerMin;
       const newCommissionMoney = (newAmount * newCommissionPct) / 100;
 
       const totalPaidMinutes = oldPaidMinutes + additionalMinutes;
@@ -908,6 +995,38 @@ function handleChatRequestEvents(socketManager, socket) {
             ((totalCommissionMoney / totalAmountForPaidMinutes) * 100).toFixed(4),
           )
           : newCommissionPct;
+
+      // Promotional split: rate/commission for the minutes after the promo
+      // only (normal minutes so far + new ones); promo minutes are kept apart.
+      let splitRatePerMin = null;
+      let splitCommissionPct = null;
+      if (splitPromo) {
+        const normalAmountSoFar = normalMinutesSoFar * oldRatePerMin;
+        const normalCommissionMoneySoFar =
+          (normalAmountSoFar * oldCommissionPct) / 100;
+        const normalMinutes = normalMinutesSoFar + additionalMinutes;
+        const normalAmount = normalAmountSoFar + newAmount;
+        splitRatePerMin =
+          normalMinutes > 0
+            ? Number((normalAmount / normalMinutes).toFixed(4))
+            : newRatePerMin;
+        splitCommissionPct =
+          normalAmount > 0
+            ? Number(
+              (
+                ((normalCommissionMoneySoFar + newCommissionMoney) /
+                  normalAmount) *
+                100
+              ).toFixed(4),
+            )
+            : newCommissionPct;
+
+        logger.info(
+          `[EXTEND PROMO SPLIT] sessionId=${sessionId} promoMinutes=${promoMinutes} promoRate=${promoRate} ` +
+          `promoCommissionPct=${promoCommissionPct} normalMinutes=${normalMinutes} ` +
+          `normalRatePerMin=${splitRatePerMin} normalCommissionPct=${splitCommissionPct}`,
+        );
+      }
 
       logger.info(
         `[EXTEND BLEND] oldPaidMinutes=${oldPaidMinutes} oldAmount=${oldAmount} oldCommissionMoney=${oldCommissionMoney} ` +
@@ -937,8 +1056,30 @@ function handleChatRequestEvents(socketManager, socket) {
             end_time: newEndTime,
             last_extended_at: now,
             total_buffer_time: totalBufferTime,
-            rate_per_minute: blendedRatePerMin,       // blended, not overwritten
-            commission_pct: blendedCommissionPct,     // blended, not overwritten
+            ...(freePromo
+              ? {
+                // promotional minutes first, then the astrologer's rate
+                rate_per_minute: newRatePerMin,
+                commission_pct: newCommissionPct,
+                is_promotional: true,
+                promotion_id: freePromo.promotionId,
+                promotionalDuration: freePromoMinutes,
+                promotional_rate: freePromo.rate,
+                promotional_commission_pct: freePromo.commissionPct,
+              }
+              : splitPromo
+              ? {
+                // promo minutes keep their own rate; these hold the
+                // astrologer's rate for the minutes after them
+                rate_per_minute: splitRatePerMin,
+                commission_pct: splitCommissionPct,
+                promotional_rate: promoRate,
+                promotional_commission_pct: promoCommissionPct,
+              }
+              : {
+                rate_per_minute: blendedRatePerMin,       // blended, not overwritten
+                commission_pct: blendedCommissionPct,     // blended, not overwritten
+              }),
             total_amount: Number(
               (
                 (session.total_amount || 0) +

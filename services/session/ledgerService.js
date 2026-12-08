@@ -14,6 +14,38 @@ const {
 } = require("../../utils/redis/sessionExtend");
 const tagService = require("../user/tagService");
 
+// Promotional session that was extended (promotional_rate is set): the
+// billable minutes are charged at the promo rate first, up to the promo
+// minutes, and the rest at rate_per_minute (the astrologer's rate).
+// Returns null for every other session, which keeps the single-rate billing.
+function promoSplitCharge(session, billableMinutes) {
+  if (
+    session.promotional_rate === null ||
+    session.promotional_rate === undefined
+  ) {
+    return null;
+  }
+  const promoMinutes = Math.min(
+    billableMinutes,
+    Number(session.promotionalDuration || 0),
+  );
+  const normalMinutes = Math.max(0, billableMinutes - promoMinutes);
+  const promoAmount = promoMinutes * Number(session.promotional_rate);
+  const normalAmount = normalMinutes * Number(session.rate_per_minute || 0);
+  const finalAmount = Number((promoAmount + normalAmount).toFixed(2));
+  const astrologerAmount = Number(
+    (
+      (promoAmount * Number(session.promotional_commission_pct || 0)) / 100 +
+      (normalAmount * Number(session.commission_pct || 0)) / 100
+    ).toFixed(2),
+  );
+  logger.info(
+    `[Ledger] Promo split for session ${session._id}: ${promoMinutes}min x ₹${session.promotional_rate} + ` +
+    `${normalMinutes}min x ₹${session.rate_per_minute} = ₹${finalAmount}, astrologer share ₹${astrologerAmount}`,
+  );
+  return { finalAmount, astrologerAmount };
+}
+
 async function createLedgerEntriesForSession(sessionId) {
   try {
     logger.info(`[Ledger] Processing session ID: ${sessionId}`);
@@ -34,7 +66,10 @@ async function createLedgerEntriesForSession(sessionId) {
     const freeUsed = Math.min(duration_minutes, freeDuration);
     const billableMinutes = Math.max(0, duration_minutes - freeUsed);
     const ratePerMin = rate_per_minute || 0;
-    const finalAmount = Number((billableMinutes * ratePerMin).toFixed(2));
+    const promoSplit = promoSplitCharge(session, billableMinutes);
+    const finalAmount = promoSplit
+      ? promoSplit.finalAmount
+      : Number((billableMinutes * ratePerMin).toFixed(2));
     console.log(
       `[Ledger] Session ${sessionId} - Duration: ${duration_minutes}min, Free used: ${freeUsed}min, Billable: ${billableMinutes}min, Rate/min: ${ratePerMin}, Final amount: ${finalAmount}`,
     );
@@ -76,9 +111,9 @@ async function createLedgerEntriesForSession(sessionId) {
       return { success: true, message: "Ledger created for free session" };
     }
     const commissionPct = Number(session.commission_pct) || 0;
-    const astrologerAmount = Number(
-      ((commissionPct / 100) * finalAmount).toFixed(2),
-    );
+    const astrologerAmount = promoSplit
+      ? promoSplit.astrologerAmount
+      : Number(((commissionPct / 100) * finalAmount).toFixed(2));
     const superAdminAmount = Number(
       (finalAmount - astrologerAmount).toFixed(2),
     );
@@ -239,8 +274,13 @@ async function finalizeSession(
 
   const ratePerMin = session.rate_per_minute || 0;
   const commissionPct = session.commission_pct || 0;
-  const finalAmount = Number((billableMinutes * ratePerMin).toFixed(2));
-  const astroShare = Number(((finalAmount * commissionPct) / 100).toFixed(2));
+  const promoSplit = promoSplitCharge(session, billableMinutes);
+  const finalAmount = promoSplit
+    ? promoSplit.finalAmount
+    : Number((billableMinutes * ratePerMin).toFixed(2));
+  const astroShare = promoSplit
+    ? promoSplit.astrologerAmount
+    : Number(((finalAmount * commissionPct) / 100).toFixed(2));
 
   logger.info(
     `[Session] Rate per minute: ${ratePerMin}, Commission %: ${commissionPct}`,
