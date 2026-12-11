@@ -979,10 +979,47 @@ function handleChatRequestEvents(socketManager, socket) {
       }
       const freePromoCost = freePromo ? freePromoMinutes * freePromo.rate : 0;
 
+      // Promo minutes cut short by a low wallet (e.g. ₹3 left when the free
+      // minutes ended → only 1 minute at ₹2): the recharge first adds the
+      // missing promo minutes, up to the promotion's configured minutes,
+      // then the rest at the astrologer's rate. Only while no minute at the
+      // astrologer's rate has been granted yet.
+      let promoTopUpMinutes = 0;
+      if (
+        promoAlreadySplit &&
+        normalMinutesSoFar === 0 &&
+        alreadyGrantedWalletMinutes === promoMinutes &&
+        promoRate > 0 &&
+        session.promotion_id
+      ) {
+        const Promotion = require("../../models/AstrologerPromotion");
+        const promotion = await Promotion.findById(session.promotion_id).lean();
+        const promoService = promotion?.services?.find(
+          (s) => Number(s.service_type) === Number(session.mode),
+        );
+        const missingPromoMinutes =
+          Number(promoService?.promotional_minutes || 0) - promoMinutes;
+        if (missingPromoMinutes > 0) {
+          promoTopUpMinutes = Math.min(
+            missingPromoMinutes,
+            Math.floor(remainingWalletBalance / promoRate),
+          );
+        }
+        if (promoTopUpMinutes > 0) {
+          logger.info(
+            `[EXTEND PROMO TOP-UP] sessionId=${sessionId} promo minutes ${promoMinutes} → ` +
+            `${promoMinutes + promoTopUpMinutes} x ₹${promoRate}`,
+          );
+        }
+      }
+      const promoTopUpCost = promoTopUpMinutes * promoRate;
+
       const additionalWalletMinutes =
         freePromoMinutes +
+        promoTopUpMinutes +
         Math.floor(
-          Math.max(0, remainingWalletBalance - freePromoCost) / newRatePerMin,
+          Math.max(0, remainingWalletBalance - freePromoCost - promoTopUpCost) /
+          newRatePerMin,
         );
 
       if (freePromo) {
@@ -1035,7 +1072,8 @@ function handleChatRequestEvents(socketManager, socket) {
 
       const newAmount = freePromo
         ? freePromoCost + (additionalMinutes - freePromoMinutes) * newRatePerMin
-        : additionalMinutes * newRatePerMin;
+        : promoTopUpCost +
+          (additionalMinutes - promoTopUpMinutes) * newRatePerMin;
       const newCommissionMoney = (newAmount * newCommissionPct) / 100;
 
       const totalPaidMinutes = oldPaidMinutes + additionalMinutes;
@@ -1062,8 +1100,13 @@ function handleChatRequestEvents(socketManager, socket) {
         const normalAmountSoFar = normalMinutesSoFar * oldRatePerMin;
         const normalCommissionMoneySoFar =
           (normalAmountSoFar * oldCommissionPct) / 100;
-        const normalMinutes = normalMinutesSoFar + additionalMinutes;
-        const normalAmount = normalAmountSoFar + newAmount;
+        // Top-up promo minutes stay with the promo minutes.
+        const newNormalAmount = newAmount - promoTopUpCost;
+        const newNormalCommissionMoney =
+          (newNormalAmount * newCommissionPct) / 100;
+        const normalMinutes =
+          normalMinutesSoFar + additionalMinutes - promoTopUpMinutes;
+        const normalAmount = normalAmountSoFar + newNormalAmount;
         splitRatePerMin =
           normalMinutes > 0
             ? Number((normalAmount / normalMinutes).toFixed(4))
@@ -1072,7 +1115,7 @@ function handleChatRequestEvents(socketManager, socket) {
           normalAmount > 0
             ? Number(
               (
-                ((normalCommissionMoneySoFar + newCommissionMoney) /
+                ((normalCommissionMoneySoFar + newNormalCommissionMoney) /
                   normalAmount) *
                 100
               ).toFixed(4),
@@ -1133,6 +1176,8 @@ function handleChatRequestEvents(socketManager, socket) {
                 commission_pct: splitCommissionPct,
                 promotional_rate: promoRate,
                 promotional_commission_pct: promoCommissionPct,
+                promotionalDuration:
+                  Number(session.promotionalDuration || 0) + promoTopUpMinutes,
               }
               : {
                 rate_per_minute: blendedRatePerMin,       // blended, not overwritten
