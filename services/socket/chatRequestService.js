@@ -659,6 +659,30 @@ function handleChatRequestEvents(socketManager, socket) {
           // recharge extends the session (chat_session_extend clears this
           // timer). Without one, end the session properly — status,
           // cache, astrologer and both apps — at the free minutes (₹0).
+          // Chat is locked from now until a recharge (chatService refuses
+          // messages): tell the astrologer's app, which stops its timer and
+          // shows the notice; a recharge sends chat_session_extended, which
+          // resumes it.
+          try {
+            const lockedSession = await ConsultationSession.findById(sessionId)
+              .select("astrologer_user_id")
+              .lean();
+            if (lockedSession?.astrologer_user_id) {
+              socketManager.io
+                .to(`user_${lockedSession.astrologer_user_id}`)
+                .emit("session_duration_completed", {
+                  sessionId,
+                  timestamp: Date.now(),
+                  message:
+                    "Free time is over. Waiting for the user to recharge.",
+                });
+            }
+          } catch (notifyErr) {
+            logger.warn(
+              `[SOCKET] Could not notify astrologer of free time end for ${sessionId}: ${notifyErr.message}`,
+            );
+          }
+
           const RECHARGE_WINDOW_MS = 75 * 1000;
           logger.info(
             `[SOCKET] Session ${sessionId}: waiting ${RECHARGE_WINDOW_MS / 1000}s for a recharge before ending.`,

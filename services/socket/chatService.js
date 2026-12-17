@@ -89,6 +89,28 @@ function handleChatEvents(socketManager, socket) {
             "Cannot send messages. Session is not active.",
           );
         }
+        // Free minutes over and not continued with paid minutes yet (customer
+        // has no balance and has not recharged): the chat is locked for both
+        // sides until a recharge extends it. The session stays open so the
+        // recharge can still continue it. A few seconds of grace while a
+        // customer with balance moves into the paid minutes.
+        const freeMinutes = Number(session.freeDuration || 0);
+        if (
+          session.is_free &&
+          freeMinutes > 0 &&
+          Number(session.duration_minutes) <= freeMinutes &&
+          Date.now() >= new Date(session.end_time).getTime() + 5000
+        ) {
+          callback?.({
+            success: false,
+            message: "Free time is over. Please recharge to continue the chat.",
+          });
+          return emitSocketError(
+            socket,
+            "FREE_TIME_OVER",
+            "Free time is over. Please recharge to continue the chat.",
+          );
+        }
         let sender = await getUser(userId);
         if (!sender) sender = { id: userId, name: "Unknown", role };
         let {alert,content:modifiedContent} = isMessageAllowed(content);
